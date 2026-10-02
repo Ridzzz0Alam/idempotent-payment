@@ -16,8 +16,9 @@ not running, the lab shows errors rather than pretending.
 ## 1. Preconditions
 
 The backend must already be running and must satisfy the contract in section 2.
-It can be written in anything; the reference implementations are NestJS and
-Go, and the frontend cannot tell them apart.
+It can be written in anything; the reference implementation is Java 21 with
+Spring Boot 4 (earlier ones were NestJS and Go), and the frontend cannot tell
+them apart.
 
 | Requirement | Value |
 |---|---|

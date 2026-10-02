@@ -19,7 +19,7 @@ reset:
 	psql "$(DB)" -c "TRUNCATE payments, idempotency_keys"
 
 proof:
-	cd backend && npm run proof -- --n $(N) --db "$(DB)" --label "$$(git describe --tags --always)"
+	cd backend && mvn -q test-compile exec:java -Dexec.args="--n $(N) --db $(DB) --label $$(git describe --tags --always)"
 
 lab:
 	cd frontend && ([ -f .env ] || cp .env.example .env) && npm install && npm run dev

@@ -30,8 +30,8 @@ flowchart LR
     end
 
     subgraph app["Application tier"]
-        A1["api-1<br/>NestJS + Fastify"]
-        A2["api-2<br/>NestJS + Fastify"]
+        A1["api-1<br/>Spring Boot 4 + Tomcat"]
+        A2["api-2<br/>Spring Boot 4 + Tomcat"]
     end
 
     subgraph data["Data tier"]
@@ -39,7 +39,7 @@ flowchart LR
         IDX{{"PRIMARY KEY on<br/>idempotency_keys.key"}}
     end
 
-    PROOF["Proof harness<br/>backend/proof/proof.ts"]
+    PROOF["Proof harness<br/>Proof.java"]
 
     UI -->|"/api/pay, /api/burst"| RH
     RH -->|"N concurrent POSTs"| NX
@@ -65,41 +65,39 @@ stateless and interchangeable; that is the point of running two.
 
 ---
 
-## 2. Module graph
+## 2. Bean graph
 
-How NestJS wires the pieces together. `DbModule` is global, so the `DB` token
-resolves anywhere without being re-imported.
+How Spring Boot wires the pieces together. Everything below the controllers is
+auto-configured from `application.yml`; the only hand-written beans are the
+controllers, the service, and one filter.
 
 ```mermaid
 flowchart TD
-    MAIN["main.ts<br/>NestFactory, FastifyAdapter,<br/>rawBody, ValidationPipe"]
-    APP["AppModule"]
-    CFG["ConfigModule<br/>global"]
-    DB["DbModule<br/>global"]
-    PAY["PaymentsModule"]
+    MAIN["PaymentsApplication<br/>@SpringBootApplication,<br/>virtual threads"]
+    FILTER["ServedByFilter<br/>X-Served-By on every response"]
     HEALTH["HealthController<br/>GET /healthz"]
 
-    CTRL["PaymentsController<br/>HTTP mapping only"]
+    CTRL["PaymentsController<br/>raw body, validation,<br/>HTTP mapping only"]
     SVC["PaymentsService<br/>the claim"]
-    POOL[("pg Pool<br/>max 20")]
+    JDBC["JdbcClient +<br/>TransactionTemplate"]
+    INIT["SQL init<br/>0001_schema.sql on boot"]
+    POOL[("HikariCP<br/>max 20")]
 
-    MAIN --> APP
-    APP --> CFG
-    APP --> DB
-    APP --> PAY
-    APP --> HEALTH
-    PAY --> CTRL
-    PAY --> SVC
+    MAIN --> FILTER
+    MAIN --> HEALTH
+    MAIN --> CTRL
     CTRL --> SVC
-    DB --> POOL
-    SVC -->|"DB token"| POOL
+    SVC --> JDBC
+    JDBC --> POOL
+    INIT --> POOL
 
     style SVC fill:#1f4e79,color:#ffffff
 ```
 
-`main.ts` enables `rawBody` because the request fingerprint has to hash the
-bytes the client actually sent. Re-serialising the validated DTO would produce
-different bytes for the same request and make the hash check meaningless.
+The controller reads the request body as raw bytes because the request
+fingerprint has to hash the bytes the client actually sent. Binding to an
+object and re-serialising it would produce different bytes for the same
+request and make the hash check meaningless.
 
 ---
 
@@ -221,13 +219,13 @@ payment, which frees the key rather than poisoning it.
 
 ## 7. Handler decision tree
 
-`ValidationPipe` runs while NestJS resolves the handler's parameters, so it
-fires before any code in the controller body. A malformed payload is therefore
-rejected before the missing-header check is reached. Both return `400`.
+The controller parses and validates the body before it looks at the headers,
+so a malformed payload is rejected before the missing-header check is reached.
+Both return `400`.
 
 ```mermaid
 flowchart TD
-    START["POST /payments"] --> VALID{"body passes<br/>ValidationPipe?"}
+    START["POST /payments"] --> VALID{"body passes<br/>validation?"}
     VALID -->|no| E400A["400 invalid payload"]
     VALID -->|yes| HDR{"Idempotency-Key<br/>present?"}
     HDR -->|no| E400B["400 missing header"]
@@ -337,10 +335,11 @@ Requests are constructed before any are released. Building them inside the loop
 would stagger the start by however long construction takes, which is the same
 order of magnitude as the window being tested.
 
-The proof harness at `backend/proof/proof.ts` does the same thing with an
-explicit undici `Agent`. Node's default dispatcher caps concurrent connections
-per origin, and left alone it would quietly serialise the burst, at which point
-even the naive build passes.
+The proof harness at `backend/src/test/java/io/idempotent/payments/proof/Proof.java`
+does the same thing with virtual threads parked on a latch. It uses the JDK
+`HttpClient`, which places no per-host cap on HTTP/1.1 connections. A client
+with a small pool would quietly serialise the burst, at which point even the
+naive build passes.
 
 ---
 

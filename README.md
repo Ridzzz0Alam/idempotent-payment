@@ -1,4 +1,4 @@
-# Retry-safe payments endpoint: NestJS + TypeScript
+# Retry-safe payments endpoint: Java 21 + Spring Boot 4
 
 One write endpoint that is safe to call twice. `POST /payments` with an
 `Idempotency-Key` header returns the same payment for the same key, forever,
@@ -26,8 +26,8 @@ flowchart LR
     end
 
     subgraph app["Application tier"]
-        A1["api-1<br/>NestJS + Fastify"]
-        A2["api-2<br/>NestJS + Fastify"]
+        A1["api-1<br/>Spring Boot 4 + Tomcat"]
+        A2["api-2<br/>Spring Boot 4 + Tomcat"]
     end
 
     subgraph data["Data tier"]
@@ -35,7 +35,7 @@ flowchart LR
         IDX{{"PRIMARY KEY on<br/>idempotency_keys.key"}}
     end
 
-    PROOF["Proof harness<br/>backend/proof/proof.ts"]
+    PROOF["Proof harness<br/>backend/src/test/java/.../Proof.java"]
 
     UI -->|"/api/pay, /api/burst"| RH
     RH -->|"N concurrent POSTs"| NX
@@ -64,12 +64,17 @@ stateless and interchangeable.
 `idempotency_keys.key` is a PRIMARY KEY. The service does not ask whether the
 key exists. It inserts, and reads the conflict as its answer:
 
-```ts
-const claimed = await tx
-  .insert(idempotencyKeys)
-  .values({ key, requestHash: hash, status: "in_progress" })
-  .onConflictDoNothing({ target: idempotencyKeys.key })
-  .returning({ key: idempotencyKeys.key });
+```java
+Optional<String> claimed = jdbc.sql("""
+        INSERT INTO idempotency_keys (key, request_hash, status)
+        VALUES (:key, :hash, 'in_progress')
+        ON CONFLICT (key) DO NOTHING
+        RETURNING key
+        """)
+    .param("key", key)
+    .param("hash", hash)
+    .query(String.class)
+    .optional();
 ```
 
 Zero rows back means someone else owns the key. One row back means you won and
@@ -77,7 +82,7 @@ may write the payment. **The claim and the payment insert commit in the same
 transaction**, so there is never a key without its payment or a payment
 without its key.
 
-`onConflictDoNothing` is load-bearing. Unlike `DO UPDATE`, it does not block on
+`ON CONFLICT DO NOTHING` is load-bearing. Unlike `DO UPDATE`, it does not block on
 a conflicting uncommitted row; it returns immediately. At 500 concurrent that
 is the difference between 499 losers releasing their connection in microseconds
 and 499 losers queueing behind the winner until the pool is exhausted.
@@ -156,12 +161,12 @@ there is no stored response to replay. Returning `200` with an empty body there
 is a data-loss bug wearing a success code.
 
 Every branch above, in one picture. Validation runs before the handler body,
-because NestJS applies pipes while resolving parameters, so a malformed body
+because the controller parses and validates the raw body first, so a malformed body
 is rejected before the missing-header check is ever reached.
 
 ```mermaid
 flowchart TD
-    START["POST /payments"] --> VALID{"body passes<br/>ValidationPipe?"}
+    START["POST /payments"] --> VALID{"body passes<br/>validation?"}
     VALID -->|no| E400A["400<br/>invalid payload"]
     VALID -->|yes| HDR{"Idempotency-Key<br/>present?"}
     HDR -->|no| E400B["400<br/>missing header"]
@@ -248,25 +253,25 @@ duplicate.
 
 ```
 backend/
-├── src/
-│   ├── main.ts                    Fastify adapter, rawBody, validation, shutdown hooks
-│   ├── app.module.ts
-│   ├── db/
-│   │   ├── schema.ts              Drizzle tables, where the PRIMARY KEY lives
-│   │   └── db.module.ts           pool, boot-time migration, graceful close
+├── pom.xml                        Spring Boot 4.1 parent, Java 21
+├── src/main/java/io/idempotent/payments/
+│   ├── PaymentsApplication.java   entry point
 │   ├── payments/
-│   │   ├── payments.service.ts    the claim. read this one.
-│   │   ├── payments.controller.ts HTTP mapping only, no logic
-│   │   ├── idempotency.types.ts   Outcome union
-│   │   └── dto/create-payment.dto.ts
-│   └── health/health.controller.ts
-├── proof/proof.ts                 500 concurrent callers, one key, DB assertions
-└── migrations/0001_schema.sql
+│   │   ├── PaymentsService.java   the claim. read this one.
+│   │   ├── PaymentsController.java HTTP mapping only, raw body, no logic
+│   │   ├── Outcome.java           sealed result type
+│   │   ├── CreatePaymentRequest.java strict body validation
+│   │   └── PaymentResponse.java   the bytes that get stored and replayed
+│   ├── health/HealthController.java
+│   └── web/ServedByFilter.java    X-Served-By on every response
+├── src/main/resources/application.yml  pool, virtual threads, boot-time schema
+├── src/test/java/.../proof/Proof.java  500 concurrent callers, one key, DB assertions
+└── migrations/0001_schema.sql     where the PRIMARY KEY lives
 frontend/                         Next.js lab; AGENT.md is its integration spec
 docs/DIAGRAMS.md                  every diagram, including deployment
 ```
 
-`payments.service.ts` is the only interesting file. Everything else is
+`PaymentsService.java` is the only interesting file. Everything else is
 transport, wiring, or measurement.
 
 ## Running locally
@@ -274,7 +279,9 @@ transport, wiring, or measurement.
 ### Prerequisites
 
 - **Docker** with Compose v2 (`docker compose`, not `docker-compose`)
-- **Node.js 20.11+** and npm, for the proof harness and the lab
+- **JDK 21** and **Maven 3.9+**, for the proof harness and for running the API
+  outside Docker. The Docker build brings its own JDK and Maven.
+- **Node.js 20.11+** and npm, for the lab
 - **make** and **curl**, optional. Every target has a plain equivalent below,
   which is the easier route on Windows.
 
@@ -285,7 +292,6 @@ Ports `5432`, `8080`, `8081`, `8082`, and `3000` must be free.
 From the repo root:
 
 ```bash
-cd backend && npm install && cd ..
 make up          # postgres + two API instances + nginx on :8080
 make proof       # 500 concurrent requests, one key
 make lab         # the interactive lab on :3000
@@ -309,8 +315,7 @@ curl http://localhost:8080/healthz          # {"status":"ok"}
 
 # 3. Run the proof
 cd backend
-npm install
-npm run proof -- --n 500
+mvn -q test-compile exec:java -Dexec.args="--n 500"
 
 # 4. Run the lab (in another terminal)
 cd frontend
@@ -344,12 +349,12 @@ run one instance directly:
 docker compose up -d db
 cd backend
 cp .env.example .env
-npm install
-npm run start:dev                           # api-local on :8080
+set -a; . ./.env; set +a                    # Spring Boot does not read .env itself
+mvn spring-boot:run                         # api-local on :8080
 ```
 
 This occupies `:8080`, so don't run it alongside the full stack. Point the
-proof at it with `npm run proof`, but note that with a single process the
+proof at it with `make proof`, but note that with a single process the
 proof no longer rules out an in-process lock. Use `make up` for the real test.
 
 ### Resetting and stopping
@@ -389,6 +394,10 @@ make down && make up && make proof
 `v0-naive` drops the primary key and does the obvious thing: `SELECT` the key,
 insert if missing. It passes every sequential test and produces something like
 17 payment rows under concurrency.
+
+The tags predate the Java port, so checking one out gives you the original
+NestJS backend and its Node proof harness (`cd backend && npm install` first).
+The SQL is identical in both, which is the only part that matters here.
 
 ```mermaid
 sequenceDiagram

@@ -1,0 +1,38 @@
+spring:
+  application:
+    name: idempotent-payments
+
+  # Every request parks on a virtual thread while it waits for the pool, so a
+  # 500-caller burst never exhausts Tomcat's worker threads.
+  threads:
+    virtual:
+      enabled: true
+
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/idem}
+    username: ${DB_USER:idem}
+    password: ${DB_PASSWORD:idem}
+    hikari:
+      # Deliberately far below the burst size. Losers must release their
+      # connection immediately; if they hold it, the experiment measures
+      # queueing rather than correctness.
+      maximum-pool-size: ${PG_POOL_MAX:20}
+      idle-timeout: 30000
+      # Keep retrying the first connection for 30s instead of failing fast,
+      # so an instance that boots before Postgres is ready waits for it.
+      initialization-fail-timeout: 30000
+
+  # Both instances race to run this on boot, which is why the SQL is written
+  # with IF NOT EXISTS throughout.
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:migrations/0001_schema.sql
+
+server:
+  port: ${PORT:8080}
+  address: 0.0.0.0
+  shutdown: graceful
+
+app:
+  instance-id: ${INSTANCE_ID:api-local}
