@@ -1,0 +1,3 @@
+# Count only the Java backend in GitHub language stats.
+# The Next.js frontend is a demo UI, so it is left out.
+frontend/** linguist-vendored
